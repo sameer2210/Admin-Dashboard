@@ -1,0 +1,10 @@
+{
+  "description": "Streamline administrative tasks with a user-friendly console designed for efficient management, enabling users to monitor and control operations seamlessly.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
