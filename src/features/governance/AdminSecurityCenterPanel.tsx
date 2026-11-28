@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   changeAdminPassword,
   disableMfa,
+  downloadBlobAsFile,
   fetchAuditLogs,
   fetchMfaStatus,
   fetchOwnAdminSessions,
@@ -14,12 +15,15 @@ import {
   revokeOtherOwnAdminSessions,
   revokeOwnAdminSession,
   verifyMfaEnroll,
+  type MfaEnrollInitData,
+  type MfaStatusData,
 } from "../../lib/adminApi";
+import { qrTextToDataUrl } from "../../lib/qrSvg";
 
 export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => void }) {
   const isLive = hasAdminSession();
   const profile = getAdminProfile();
-  const [mfaStatus, setMfaStatus] = useState<Record<string, unknown> | null>(null);
+  const [mfaStatus, setMfaStatus] = useState<MfaStatusData | null>(null);
   const [sessions, setSessions] = useState<Array<Record<string, unknown>>>([]);
   const [recentAudits, setRecentAudits] = useState<Array<Record<string, unknown>>>([]);
   const [toast, setToast] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
@@ -29,7 +33,7 @@ export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => 
 
   const [mfaPassword, setMfaPassword] = useState("");
   const [mfaCode, setMfaCode] = useState("");
-  const [enrollData, setEnrollData] = useState<{ secret?: string; otpauthUrl?: string } | null>(null);
+  const [enrollData, setEnrollData] = useState<MfaEnrollInitData | null>(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
 
   const loadSecurity = useCallback(async () => {
@@ -53,6 +57,18 @@ export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => 
   }, [loadSecurity]);
 
   const mfaEnabled = Boolean(mfaStatus?.enabled || mfaStatus?.status === "enabled");
+  const manualKey = enrollData?.manualEntryKey || enrollData?.secret || "";
+  const otpauthUri = enrollData?.otpauthUri || enrollData?.otpauthUrl || "";
+  const qrDataUrl = otpauthUri ? qrTextToDataUrl(otpauthUri) : null;
+
+  const copyText = async (label: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setToast({ tone: "success", text: `${label} copied to clipboard.` });
+    } catch {
+      setToast({ tone: "danger", text: `Unable to copy ${label}. Copy it manually.` });
+    }
+  };
 
   const handleChangePassword = async () => {
     if (!currentPassword || !newPassword) return;
@@ -182,6 +198,9 @@ export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => 
                 <div className="panel-title">Two-Factor Authentication (TOTP MFA)</div>
                 <div className="panel-sub">
                   Status: {mfaEnabled ? "Enabled & Required for Step-Up" : String(mfaStatus?.status || "Disabled")}
+                  {typeof mfaStatus?.remainingRecoveryCodesCount === "number"
+                    ? ` · ${mfaStatus.remainingRecoveryCodesCount} recovery codes remaining`
+                    : ""}
                 </div>
               </div>
               <span className="status">{mfaEnabled ? "Protected" : "Unenrolled"}</span>
@@ -197,10 +216,44 @@ export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => 
 
               {enrollData && (
                 <div style={{ padding: 12, background: "#11141a", borderRadius: 8, border: "1px solid #2b313c", fontSize: 12 }}>
-                  <div><b>Authenticator Secret:</b> <code>{enrollData.secret || "See OTPAuth URL"}</code></div>
-                  {enrollData.otpauthUrl && (
-                    <div style={{ marginTop: 4, wordBreak: "break-all", color: "var(--muted)" }}>
-                      {enrollData.otpauthUrl}
+                  {qrDataUrl && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 10 }}>
+                      <img
+                        src={qrDataUrl}
+                        alt="TOTP Authenticator QR Code"
+                        width={140}
+                        height={140}
+                        style={{ borderRadius: 6, background: "#ffffff", padding: 4 }}
+                      />
+                      <div style={{ color: "var(--muted)", lineHeight: 1.5 }}>
+                        Scan this QR code with Google Authenticator, Authy, or 1Password, then enter the 6-digit code below to activate MFA.
+                      </div>
+                    </div>
+                  )}
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div><b>Manual Setup Key:</b> <code>{manualKey || "Not provided"}</code></div>
+                    {manualKey && (
+                      <button type="button" className="button quiet" onClick={() => void copyText("Setup key", manualKey)}>
+                        <span>Copy Key</span>
+                      </button>
+                    )}
+                  </div>
+                  {otpauthUri && (
+                    <div style={{ marginTop: 8 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <b>Authenticator URI (otpauth):</b>
+                        <button type="button" className="button quiet" onClick={() => void copyText("OTPAuth URI", otpauthUri)}>
+                          <span>Copy URI</span>
+                        </button>
+                      </div>
+                      <div style={{ marginTop: 4, wordBreak: "break-all", color: "var(--muted)" }}>
+                        {otpauthUri}
+                      </div>
+                    </div>
+                  )}
+                  {enrollData.expiresAt && (
+                    <div style={{ marginTop: 6, color: "var(--muted)" }}>
+                      Pending enrollment expires: {new Date(enrollData.expiresAt).toLocaleTimeString("en-IN")}
                     </div>
                   )}
                 </div>
@@ -208,7 +261,21 @@ export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => 
 
               {recoveryCodes && recoveryCodes.length > 0 && (
                 <div style={{ padding: 12, background: "#11141a", borderRadius: 8, border: "1px solid #2b313c", fontSize: 12 }}>
-                  <b>Backup Recovery Codes (save immediately):</b>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <b>Backup Recovery Codes (save immediately):</b>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button type="button" className="button quiet" onClick={() => void copyText("Recovery codes", recoveryCodes.join("\n"))}>
+                        <span>Copy All</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="button quiet"
+                        onClick={() => downloadBlobAsFile(new Blob([recoveryCodes.join("\n") + "\n"], { type: "text/plain" }), "stron-admin-recovery-codes.txt")}
+                      >
+                        <span>Download .txt</span>
+                      </button>
+                    </div>
+                  </div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 4, marginTop: 6 }}>
                     {recoveryCodes.map((c) => <code key={c}>{c}</code>)}
                   </div>
@@ -230,6 +297,11 @@ export function AdminSecurityCenterPanel({ onSignedOut }: { onSignedOut?: () => 
                     <button type="button" className="button default" onClick={() => void handleReenroll()}>
                       <span>Rotate Secret (Re-enroll)</span>
                     </button>
+                    {enrollData && (
+                      <button type="button" className="button primary" onClick={() => void handleVerifyEnroll()}>
+                        <span>Verify New Authenticator Code</span>
+                      </button>
+                    )}
                     <button type="button" className="button default" onClick={() => void handleRegenerateCodes()}>
                       <span>Regenerate Recovery Codes</span>
                     </button>

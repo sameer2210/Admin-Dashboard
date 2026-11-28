@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   hasAdminSession,
+  hasAdminPermission,
+  hasAnyAdminPermission,
+  bootstrapAdminSession,
+  subscribeAdminSessionChange,
   loginAdmin,
   verifyAdminMfaLogin,
   logoutAdmin,
@@ -118,6 +122,37 @@ function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   };
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{paths[name]}</svg>;
 }
+
+const NAV_ITEM_PERMISSIONS: Record<string, string[]> = {
+  Overview: ["dashboard:read"],
+  Individuals: ["users:read"],
+  Businesses: ["users:read"],
+  Trainers: ["users:read"],
+  Accounts: ["users:read"],
+  "Customer Segments": ["users:read"],
+  "Listings & Plans": ["listings:read"],
+  "Web Catalog": ["listings:read"],
+  "Social & Challenges": ["moderation:read"],
+  "Training & Wellness": ["moderation:read"],
+  Events: ["events:read"],
+  "Partnerships & Requests": ["moderation:read"],
+  "Content Library": ["moderation:read"],
+  "Revenue Overview": ["finance:read"],
+  "Plans & Subscriptions": ["finance:read"],
+  Transactions: ["finance:read"],
+  "Payouts & Banking": ["finance:read"],
+  Promotions: ["offers:read", "finance:read"],
+  "Action Queue": ["verifications:read", "moderation:read", "disputes:read", "support:read"],
+  "Support Center": ["support:read"],
+  Communications: ["notifications:write", "support:read"],
+  "Service Health": ["dashboard:read"],
+  Analytics: ["dashboard:read"],
+  Reports: ["reports:read"],
+  "Team & Access": ["admins:read", "roles:read"],
+  Platform: ["settings:read"],
+  "Security & Audit": ["audit:read"],
+  "Company Settings": ["settings:read"],
+};
 
 const nav = [
   { section: "Home", icon: "grid", items: ["Overview"] },
@@ -2212,50 +2247,58 @@ function DataPage({ title, onRow, onInspect }: { title: string; onRow: (name: st
   const [selected,setSelected] = useState<number[]>([]);
   const [managedRows,setManagedRows] = useState<string[][]>(()=>isLive ? [] : data.rows.map(row=>[...row]));
   const [liveTotal,setLiveTotal] = useState<number | null>(null);
+  const [page,setPage] = useState(1);
   const [reloadTick,setReloadTick] = useState(0);
   const [promptMode,setPromptMode] = useState<LiveConsoleActionMode | null>(null);
   const [actionToast,setActionToast] = useState<string | null>(null);
   const [entityAction,setEntityAction] = useState<{action:"verify"|"remove"|"delete";index:number}|null>(null);
   useEffect(()=>localStorage.setItem(`stron-filter-${title}`,query),[query,title]);
+  useEffect(()=>{setPage(1)},[title,query]);
   useEffect(() => {
     if (!hasAdminSession()) {
       setManagedRows(data.rows.map((r) => [...r]));
       setLiveTotal(null);
       return;
     }
-    loadLiveDataPageResult(title, query)
+    loadLiveDataPageResult(title, query, page)
       .then((live) => {
         if (live) {
           setManagedRows(live.rows);
           setLiveTotal(live.total ?? live.rows.length);
         }
       })
-      .catch(() => {});
-  }, [title, query, data, reloadTick]);
+      .catch((err) => {
+        setActionToast(err instanceof Error ? err.message : `Failed to load ${title}`);
+      });
+  }, [title, query, page, data, reloadTick]);
   const rows = managedRows.map((row,index)=>({row,index})).filter(({row})=>row.join(" ").toLowerCase().includes(query.toLowerCase()));
   const managedEntityTypes:Record<string,string>={Businesses:"business",Events:"event",Accounts:"user",Users:"user"};
   const manageEntities=Object.hasOwn(managedEntityTypes,title);
-  const applyEntityAction=()=>{
+  const applyEntityAction=async ()=>{
     if(!entityAction)return;
     const row = managedRows[entityAction.index];
     const targetId = row?.[1];
-    if (hasAdminSession() && targetId) {
-      if (title === "Businesses") {
-        if (entityAction.action === "verify") void approveVerification("business", targetId);
-        else void rejectVerification("business", targetId, "Removed via Businesses directory");
-      } else if (title === "Events") {
-        if (entityAction.action === "verify") void approveEvent(targetId);
-        else void rejectEvent(targetId, "Removed via Events directory");
-      } else if (title === "Accounts" || title === "Users") {
-        if (entityAction.action === "delete") void deleteUser(targetId);
-        else if (entityAction.action === "remove") void banUser(targetId, "Suspended via admin directory");
-        else void unbanUser(targetId);
+    try {
+      if (hasAdminSession() && targetId) {
+        if (title === "Businesses") {
+          if (entityAction.action === "verify") await approveVerification("business", targetId);
+          else await rejectVerification("business", targetId, "Removed via Businesses directory");
+        } else if (title === "Events") {
+          if (entityAction.action === "verify") await approveEvent(targetId);
+          else await rejectEvent(targetId, "Removed via Events directory");
+        } else if (title === "Accounts" || title === "Users") {
+          if (entityAction.action === "delete") await deleteUser(targetId);
+          else if (entityAction.action === "remove") await banUser(targetId, "Suspended via admin directory");
+          else await unbanUser(targetId);
+        }
+        setActionToast(`${title} action completed on Stron-Backend.`);
+        setReloadTick((t) => t + 1);
       }
+      setEntityAction(null);
+    } catch (err) {
+      setActionToast(err instanceof Error ? err.message : `Failed to ${entityAction.action} ${title}`);
+      setEntityAction(null);
     }
-    if(entityAction.action==="delete")setManagedRows(current=>current.filter((_,index)=>index!==entityAction.index));
-    else if(entityAction.action==="remove")setManagedRows(current=>current.map((row,index)=>index===entityAction.index?row.map((cell,column)=>data.columns[column]==="Status"?"Removed":cell):row));
-    else setManagedRows(current=>current.map((row,index)=>index===entityAction.index?row.map((cell,column)=>data.columns[column]==="Verification"?"Verified":data.columns[column]==="Status"?"Active":cell):row));
-    setEntityAction(null);
   };
   const totalDisplay = (liveTotal ?? rows.length).toLocaleString("en-IN");
   return <div className="page">
@@ -2267,7 +2310,7 @@ function DataPage({ title, onRow, onInspect }: { title: string; onRow: (name: st
       {selected.length>0&&<div className="bulk-bar"><div><Icon name="check"/><span>You selected <b>{selected.length} {title.toLowerCase()}</b>. Bulk actions always require confirmation.</span></div><Button onClick={()=>setSelected([])}>Cancel</Button><Button tone="danger">Continue to action</Button></div>}
       {manageEntities&&<div className="management-note"><Icon name="shield" size={15}/><span><b>Creator-content controls</b> Every row can be verified, removed (unlisted), or permanently deleted with recorded audit justification.</span></div>}
       <div className="table-scroll"><table><thead><tr><th><input type="checkbox" checked={selected.length===rows.length&&rows.length>0} onChange={e=>setSelected(e.target.checked?rows.map((_,i)=>i):[])}/></th>{data.columns.map(c=><th key={c}>{c} <span>↕</span></th>)}<th style={{textAlign:"right"}}>Actions</th></tr></thead><tbody>{rows.map(({row,index},ri)=><tr key={index} onClick={()=>onRow(title,row)} style={{cursor:"pointer"}}><td><input type="checkbox" checked={selected.includes(ri)} onChange={e=>setSelected(e.target.checked?[...selected,ri]:selected.filter(x=>x!==ri))} onClick={e=>e.stopPropagation()}/></td>{row.map((cell,ci)=><td key={ci}>{ci===0?<div className="entity-cell"><span className="avatar small">{cell.split(" ").map(x=>x[0]).slice(0,2).join("")}</span><b>{cell}</b></div>:data.columns[ci]?.match(/Status|Verification|MFA|Result/)?<Status>{cell}</Status>:cell}</td>)}<td onClick={e=>e.stopPropagation()}><div style={{display:"flex",alignItems:"center",justifyContent:"flex-end",gap:6}}><button className="entity-info-btn" title="Inspect entity details & audit trail" onClick={()=>{onInspect?.(resolveEntityInfo(title,row,data.columns))}}><Icon name="info" size={13}/><span>Info</span></button>{manageEntities?<div className="row-actions"><Button tone="quiet" onClick={()=>setEntityAction({action:"verify",index})}>Verify</Button><Button tone="default" onClick={()=>setEntityAction({action:"remove",index})}>Remove</Button><Button tone="danger" onClick={()=>setEntityAction({action:"delete",index})}>Delete</Button></div>:<button className="icon-button" onClick={()=>onInspect?.(resolveEntityInfo(title,row,data.columns))}><Icon name="more"/></button>}</div></td></tr>)}</tbody></table>{rows.length===0&&<div className="empty-state"><span><Icon name="search"/></span><b>No {title.toLowerCase()} found</b><p>There are no records matching your current search and filters.</p><Button onClick={()=>setQuery("")}>Clear filters</Button></div>}</div>
-      <div className="pagination"><span>Showing {rows.length > 0 ? 1 : 0}–{rows.length} of {totalDisplay}</span><div><button disabled>Previous</button><button className="active">1</button><button disabled>Next</button></div></div>
+      <div className="pagination"><span>Page {page} · Showing {rows.length} of {totalDisplay}</span><div><button disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button><button className="active">{page}</button><button disabled={rows.length < 25 || (liveTotal !== null && page * 25 >= liveTotal)} onClick={() => setPage((p) => p + 1)}>Next</button></div></div>
     </div>
     {entityAction&&<EntityActionModal entityType={managedEntityTypes[title]||"entity"} entityName={managedRows[entityAction.index]?.[0]||title} action={entityAction.action} close={()=>setEntityAction(null)} confirm={applyEntityAction}/>}
     {promptMode&&<ActionPromptModal mode={promptMode} close={()=>setPromptMode(null)} onCompleted={(msg)=>{setActionToast(msg);setReloadTick(t=>t+1);}}/>}
@@ -3446,12 +3489,17 @@ function ModuleScreen({title, onInspect}:{title:string; onInspect?:(entity:Entit
   const cfg=completeModules[title];
   const isLive = hasAdminSession();
   const [q,setQ]=useState("");
+  const [page,setPage]=useState(1);
   const [view,setView]=useState("All");
   const [managedRows,setManagedRows]=useState<string[][]>([]);
   const [liveMetrics,setLiveMetrics]=useState<Array<[string,string]>|null>(null);
   const [actionToast,setActionToast]=useState<string|null>(null);
   const [entityAction,setEntityAction]=useState<{action:"verify"|"remove"|"delete";index:number}|null>(null);
   const [promptMode,setPromptMode]=useState<LiveConsoleActionMode | null>(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [title, q]);
 
   const loadModule = useCallback(async () => {
     if (!hasAdminSession()) {
@@ -3460,15 +3508,16 @@ function ModuleScreen({title, onInspect}:{title:string; onInspect?:(entity:Entit
       return;
     }
     try {
-      const live = await loadLiveModuleRows(title, q);
+      const live = await loadLiveModuleRows(title, q, page);
       const rowsToSet = live ?? [];
       setManagedRows(rowsToSet);
       const m = await loadLiveModuleMetrics(title, rowsToSet);
       setLiveMetrics(m);
-    } catch {
+    } catch (err) {
       setManagedRows([]);
+      setActionToast(err instanceof Error ? err.message : `Failed to load ${title}`);
     }
-  }, [title, q, cfg]);
+  }, [title, q, page, cfg]);
 
   useEffect(() => {
     void loadModule();
@@ -3558,7 +3607,7 @@ function ModuleScreen({title, onInspect}:{title:string; onInspect?:(entity:Entit
     <div className="page-head"><div><div className="eyebrow">STRON Control Center</div><div className="page-title">{title}</div><div className="page-subtitle">{cfg.subtitle}</div></div><Button tone="primary" icon={cfg.primary.includes("Export")?"download":"activity"} onClick={handlePrimaryClick}>{cfg.primary}</Button></div>
     {actionToast && <div className="action-toast info" style={{ marginBottom: 12 }}><Icon name="check" size={16}/><span>{actionToast}</span></div>}
     <div className="metrics six">{metricsList.map(([a,b])=><Metric label={a} value={b} key={a}/>)}</div>
-    <div className="table-panel"><div className="table-tools"><div className="search-field"><Icon name="search" size={15}/><input value={q} onChange={e=>setQ(e.target.value)} placeholder={`Search ${title.toLowerCase()}...`}/></div><div className="tool-actions"><Button icon="download" onClick={() => { if (isLive) void downloadReportCsv("executive_summary"); }}>Export</Button></div></div><div className="saved"><span>Saved views</span><button className={view==="All"?"active":""} onClick={()=>setView("All")}>All</button>{title==="Coupons"&&<button className={view==="PRO purchases"?"active":""} onClick={()=>setView("PRO purchases")}>PRO purchases</button>}<button className={view==="Requires attention"?"active":""} onClick={()=>setView("Requires attention")}>Requires attention</button></div>{canManage&&<div className="management-note"><Icon name="shield" size={15}/><span><b>Verification controls enabled</b> Verify publishes trust status; Remove unlists content; Delete permanently purges the record.</span></div>}<div className="table-scroll"><table><thead><tr><th><input type="checkbox"/></th>{cfg.columns.map(x=><th key={x}>{x} <span>↕</span></th>)}<th style={{textAlign:"right"}}>Actions</th></tr></thead><tbody>{visibleRows.length === 0 ? <tr><td colSpan={cfg.columns.length + 2} style={{ textAlign: "center", color: "var(--muted)", padding: 20 }}>No {title.toLowerCase()} records found in Stron-Backend.</td></tr> : visibleRows.map(({row,index})=><tr key={index} style={{cursor:"pointer"}} onClick={()=>onInspect?.(resolveEntityInfo(title,row,cfg.columns))}><td onClick={e=>e.stopPropagation()}><input type="checkbox"/></td>{row.map((x,j)=><td key={j}>{j===0?<b>{x}</b>:j===row.length-1?<Status>{x}</Status>:x}</td>)}<td onClick={e=>e.stopPropagation()}><div style={{display:"flex",alignItems:"center",justifyContent:"flex-end",gap:6}}><button className="entity-info-btn" title="Inspect entity details & audit trail" onClick={()=>{onInspect?.(resolveEntityInfo(title,row,cfg.columns))}}><Icon name="info" size={13}/><span>Info</span></button>{canManage?<div className="row-actions"><Button tone="quiet" onClick={()=>setEntityAction({action:"verify",index})}>Verify</Button><Button tone="default" onClick={()=>setEntityAction({action:"remove",index})}>Remove</Button><Button tone="danger" onClick={()=>setEntityAction({action:"delete",index})}>Delete</Button>{title==="Challenges"&&isLive?<Button tone="quiet" onClick={()=>setPromptMode({kind:"challengeDetails",challengeId:row[1]||row[0],title:row[0]})}>Leaderboard</Button>:null}</div>:isLive&&title==="Payments"||isLive&&title==="Refunds"?<Button tone="danger" onClick={()=>setPromptMode({kind:"refundPayment",paymentId:row[1]||row[0],label:row[0]})}>Refund</Button>:isLive&&title==="Subscriptions"?<div className="row-actions"><Button tone="quiet" onClick={()=>setPromptMode({kind:"entitlementTimeline",userId:row[2]||row[0]})}>Timeline</Button><Button tone="danger" onClick={()=>setPromptMode({kind:"revokeEntitlement",initialUid:row[2]||row[0]})}>Revoke</Button></div>:isLive&&title==="Payouts"?<Button tone="primary" onClick={()=>setPromptMode({kind:"releasePayout",payoutId:row[1]||row[0],label:row[0]})}>Release</Button>:isLive&&title==="Bank Accounts"?<Button tone="primary" onClick={()=>setPromptMode({kind:"verifyBankAccount",bankId:row[1]||row[0],label:row[0]})}>Verify</Button>:isLive&&title==="Webhooks"?<Button tone="primary" onClick={()=>{void retryWebhook(row[0]).then(()=>{setActionToast(`Webhook ${row[0]} queued for retry.`);void loadModule()}).catch((e)=>setActionToast(e instanceof Error?e.message:"Retry failed"))}}>Retry</Button>:isLive&&title==="Disputes"?<Button tone="default" onClick={()=>setPromptMode({kind:"updateDispute",disputeId:row[0],label:row[1]})}>Update</Button>:isLive&&title==="Support"?<Button tone="default" onClick={()=>setPromptMode({kind:"updateTicket",ticketId:row[0],label:row[1]})}>Update</Button>:isLive&&title==="Sessions"?<Button tone="danger" onClick={()=>setPromptMode({kind:"revokeSession",sessionId:row[0]})}>Revoke</Button>:isLive&&title==="Impersonation"?<Button tone="danger" onClick={()=>setPromptMode({kind:"revokeImpersonation",id:row[1]||row[0]})}>Revoke</Button>:<button className="icon-button" onClick={()=>onInspect?.(resolveEntityInfo(title,row,cfg.columns))}><Icon name="more"/></button>}</div></td></tr>)}</tbody></table></div><div className="pagination"><span>Showing {visibleRows.length} live results</span><div><button disabled>Previous</button><button className="active">1</button><button disabled>Next</button></div></div></div>{entityAction&&<EntityActionModal entityType={entityType} entityName={managedRows[entityAction.index]?.[0]||title} action={entityAction.action} close={()=>setEntityAction(null)} confirm={applyEntityAction}/>}{promptMode&&<ActionPromptModal mode={promptMode} close={()=>setPromptMode(null)} onCompleted={(msg)=>{setActionToast(msg);void loadModule();}}/>}
+    <div className="table-panel"><div className="table-tools"><div className="search-field"><Icon name="search" size={15}/><input value={q} onChange={e=>setQ(e.target.value)} placeholder={`Search ${title.toLowerCase()}...`}/></div><div className="tool-actions"><Button icon="download" onClick={() => { if (isLive) void downloadReportCsv("executive_summary"); }}>Export</Button></div></div><div className="saved"><span>Saved views</span><button className={view==="All"?"active":""} onClick={()=>setView("All")}>All</button>{title==="Coupons"&&<button className={view==="PRO purchases"?"active":""} onClick={()=>setView("PRO purchases")}>PRO purchases</button>}<button className={view==="Requires attention"?"active":""} onClick={()=>setView("Requires attention")}>Requires attention</button></div>{canManage&&<div className="management-note"><Icon name="shield" size={15}/><span><b>Verification controls enabled</b> Verify publishes trust status; Remove unlists content; Delete permanently purges the record.</span></div>}<div className="table-scroll"><table><thead><tr><th><input type="checkbox"/></th>{cfg.columns.map(x=><th key={x}>{x} <span>↕</span></th>)}<th style={{textAlign:"right"}}>Actions</th></tr></thead><tbody>{visibleRows.length === 0 ? <tr><td colSpan={cfg.columns.length + 2} style={{ textAlign: "center", color: "var(--muted)", padding: 20 }}>No {title.toLowerCase()} records found in Stron-Backend.</td></tr> : visibleRows.map(({row,index})=><tr key={index} style={{cursor:"pointer"}} onClick={()=>onInspect?.(resolveEntityInfo(title,row,cfg.columns))}><td onClick={e=>e.stopPropagation()}><input type="checkbox"/></td>{row.map((x,j)=><td key={j}>{j===0?<b>{x}</b>:j===row.length-1?<Status>{x}</Status>:x}</td>)}<td onClick={e=>e.stopPropagation()}><div style={{display:"flex",alignItems:"center",justifyContent:"flex-end",gap:6}}><button className="entity-info-btn" title="Inspect entity details & audit trail" onClick={()=>{onInspect?.(resolveEntityInfo(title,row,cfg.columns))}}><Icon name="info" size={13}/><span>Info</span></button>{canManage?<div className="row-actions"><Button tone="quiet" onClick={()=>setEntityAction({action:"verify",index})}>Verify</Button><Button tone="default" onClick={()=>setEntityAction({action:"remove",index})}>Remove</Button><Button tone="danger" onClick={()=>setEntityAction({action:"delete",index})}>Delete</Button>{title==="Challenges"&&isLive?<Button tone="quiet" onClick={()=>setPromptMode({kind:"challengeDetails",challengeId:row[1]||row[0],title:row[0]})}>Leaderboard</Button>:null}</div>:isLive&&(title==="Payments"||title==="Refunds")&&hasAdminPermission("finance:write")?<Button tone="danger" onClick={()=>setPromptMode({kind:"refundPayment",paymentId:row[1]||row[0],label:row[0]})}>Refund</Button>:isLive&&title==="Subscriptions"?<div className="row-actions"><Button tone="quiet" onClick={()=>setPromptMode({kind:"entitlementTimeline",userId:row[2]||row[0]})}>Timeline</Button>{hasAdminPermission("entitlements:write")&&<Button tone="danger" onClick={()=>setPromptMode({kind:"revokeEntitlement",initialUid:row[2]||row[0]})}>Revoke</Button>}</div>:isLive&&title==="Payouts"&&hasAdminPermission("finance:write")?<Button tone="primary" onClick={()=>setPromptMode({kind:"releasePayout",payoutId:row[1]||row[0],label:row[0]})}>Release</Button>:isLive&&title==="Bank Accounts"&&hasAdminPermission("finance:write")?<Button tone="primary" onClick={()=>setPromptMode({kind:"verifyBankAccount",bankId:row[1]||row[0],label:row[0]})}>Verify</Button>:isLive&&title==="Webhooks"?<Button tone="primary" onClick={()=>{void retryWebhook(row[0]).then(()=>{setActionToast(`Webhook ${row[0]} queued for retry.`);void loadModule()}).catch((e)=>setActionToast(e instanceof Error?e.message:"Retry failed"))}}>Retry</Button>:isLive&&title==="Disputes"?<Button tone="default" onClick={()=>setPromptMode({kind:"updateDispute",disputeId:row[0],label:row[1]})}>Update</Button>:isLive&&title==="Support"?<Button tone="default" onClick={()=>setPromptMode({kind:"updateTicket",ticketId:row[0],label:row[1]})}>Update</Button>:isLive&&title==="Sessions"?<Button tone="danger" onClick={()=>setPromptMode({kind:"revokeSession",sessionId:row[0]})}>Revoke</Button>:isLive&&title==="Impersonation"&&hasAdminPermission("impersonate:write")?<Button tone="danger" onClick={()=>setPromptMode({kind:"revokeImpersonation",id:row[1]||row[0]})}>Revoke</Button>:<button className="icon-button" onClick={()=>onInspect?.(resolveEntityInfo(title,row,cfg.columns))}><Icon name="more"/></button>}</div></td></tr>)}</tbody></table></div><div className="pagination"><span>Page {page} · Showing {visibleRows.length} live results</span><div><button disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button><button className="active">{page}</button><button disabled={visibleRows.length < 25} onClick={() => setPage((p) => p + 1)}>Next</button></div></div></div>{entityAction&&<EntityActionModal entityType={entityType} entityName={managedRows[entityAction.index]?.[0]||title} action={entityAction.action} close={()=>setEntityAction(null)} confirm={applyEntityAction}/>}{promptMode&&<ActionPromptModal mode={promptMode} close={()=>setPromptMode(null)} onCompleted={(msg)=>{setActionToast(msg);void loadModule();}}/>}
   </div>;
 }
 
@@ -5965,15 +6014,15 @@ function SubscriptionCouponsScreen({ navigate, onInspect }: { navigate: (route: 
     setCode(`${prefix}${num}`);
   };
 
-  const handlePublishCoupon = (e?: React.FormEvent) => {
+  const handlePublishCoupon = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!code.trim()) {
-      alert("Please enter or generate a coupon code.");
+      setToast({ message: "Please enter or generate a coupon code.", type: "danger" });
       return;
     }
     const cleanCode = code.trim().toUpperCase();
     if (coupons.some((c) => c.code === cleanCode)) {
-      alert(`Coupon code "${cleanCode}" already exists.`);
+      setToast({ message: `Coupon code "${cleanCode}" already exists.`, type: "danger" });
       return;
     }
 
@@ -5993,79 +6042,96 @@ function SubscriptionCouponsScreen({ navigate, onInspect }: { navigate: (route: 
       campaignTag: campaignTag || "Admin Created",
     };
 
-    if (hasAdminSession()) {
-      const startsAt = new Date().toISOString();
-      const endsAt = new Date(Date.now() + expiryDays * 86400_000).toISOString();
-      void createPromoCampaign({
-        name: campaignTag || `Promo ${cleanCode}`,
-        status: "ACTIVE",
-        startsAt,
-        endsAt,
-        maxRedemptions: Number(maxRedemptions) || 100,
-        platforms: ["ios", "android"],
-      })
-        .then((camp) =>
-          createPromoOffer({
-            code: cleanCode,
-            campaignId: String(camp._id || ""),
-            mapping: {
-              revenueCatOfferingId: "off_stron_pro",
-              packageIdentifier: "$rc_monthly",
-            },
-            copy: { headline: `${discountValue}${discountType} off ${tier}` },
-            billingTerms: {
-              durationKind:
-                billingDuration === "Every Cycle (Lifetime)"
-                  ? "PERMANENT"
-                  : billingDuration === "Annual Only"
-                    ? "N_PERIODS"
-                    : "ONE_PERIOD",
-              ...(billingDuration === "Annual Only" ? { periodCount: 1, periodUnit: "YEAR" } : {}),
-              discountType: discountType === "₹" ? "FIXED_AMOUNT" : "PERCENTAGE",
-              discountValue: Number(discountValue) || 10,
-            },
-            expiresAt: endsAt,
-          }),
-        )
-        .catch(() => {});
+    try {
+      if (hasAdminSession()) {
+        const startsAt = new Date().toISOString();
+        const endsAt = new Date(Date.now() + expiryDays * 86400_000).toISOString();
+        const camp = await createPromoCampaign({
+          name: campaignTag || `Promo ${cleanCode}`,
+          status: "ACTIVE",
+          startsAt,
+          endsAt,
+          maxRedemptions: Number(maxRedemptions) || 100,
+          platforms: ["ios", "android"],
+        });
+        await createPromoOffer({
+          code: cleanCode,
+          campaignId: String(camp._id || ""),
+          mapping: {
+            revenueCatOfferingId: "off_stron_pro",
+            packageIdentifier: "$rc_monthly",
+          },
+          copy: { headline: `${discountValue}${discountType} off ${tier}` },
+          billingTerms: {
+            durationKind:
+              billingDuration === "Every Cycle (Lifetime)"
+                ? "PERMANENT"
+                : billingDuration === "Annual Only"
+                  ? "N_PERIODS"
+                  : "ONE_PERIOD",
+            ...(billingDuration === "Annual Only" ? { periodCount: 1, periodUnit: "YEAR" } : {}),
+            discountType: discountType === "₹" ? "FIXED_AMOUNT" : "PERCENTAGE",
+            discountValue: Number(discountValue) || 10,
+          },
+          expiresAt: endsAt,
+        });
+      }
+      setCoupons([newCoupon, ...coupons]);
+      setCreateModal(false);
+      setCode("");
+      setToast({
+        message: `STRON Subscription Coupon "${cleanCode}" successfully published and activated.`,
+        type: "success",
+      });
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : `Failed to publish coupon "${cleanCode}".`,
+        type: "danger",
+      });
     }
-    setCoupons([newCoupon, ...coupons]);
-    setCreateModal(false);
-    setCode("");
-    setToast({
-      message: `STRON Subscription Coupon "${cleanCode}" successfully published and activated.`,
-      type: "success",
-    });
   };
 
-  const handleToggleStatus = (id: string) => {
+  const handleToggleStatus = async (id: string) => {
     const targetCoupon = coupons.find((c) => c.id === id);
     const nextActive = targetCoupon ? targetCoupon.status !== "Active" : false;
     const nextApiStatus = nextActive ? "ACTIVE" : "INACTIVE";
-    if (hasAdminSession() && id.includes("::")) {
-      const [campId, offerId] = id.split("::");
-      if (offerId) {
-        void updateOfferStatus(offerId, nextApiStatus, `Toggled to ${nextApiStatus} from admin console`).catch(() => {
-          if (campId && !nextActive) void pausePromoCampaign(campId, "Paused from admin console").catch(() => {});
-        });
-      } else if (campId) {
-        if (!nextActive) void pausePromoCampaign(campId, "Toggled from admin console").catch(() => {});
-        else void updateCouponStatus(campId, nextApiStatus, "Resumed from admin console").catch(() => {});
-      }
-    }
-    setCoupons((prev) =>
-      prev.map((c) => {
-        if (c.id === id) {
-          const newStatus = c.status === "Active" ? "Paused" : "Active";
-          setToast({
-            message: `Coupon "${c.code}" is now ${newStatus}.`,
-            type: newStatus === "Active" ? "success" : "info",
-          });
-          return { ...c, status: newStatus };
+    try {
+      if (hasAdminSession() && id.includes("::")) {
+        const [campId, offerId] = id.split("::");
+        if (offerId) {
+          try {
+            await updateOfferStatus(offerId, nextApiStatus, `Toggled to ${nextApiStatus} from admin console`);
+          } catch (offerErr) {
+            if (campId && !nextActive) {
+              await pausePromoCampaign(campId, "Paused from admin console");
+            } else {
+              throw offerErr;
+            }
+          }
+        } else if (campId) {
+          if (!nextActive) await pausePromoCampaign(campId, "Toggled from admin console");
+          else await updateCouponStatus(campId, nextApiStatus, "Resumed from admin console");
         }
-        return c;
-      })
-    );
+      }
+      setCoupons((prev) =>
+        prev.map((c) => {
+          if (c.id === id) {
+            const newStatus = c.status === "Active" ? "Paused" : "Active";
+            setToast({
+              message: `Coupon "${c.code}" is now ${newStatus}.`,
+              type: newStatus === "Active" ? "success" : "info",
+            });
+            return { ...c, status: newStatus };
+          }
+          return c;
+        })
+      );
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : "Failed to update promotion status.",
+        type: "danger",
+      });
+    }
   };
 
   const handleDeleteCoupon = async (id: string, code: string) => {
@@ -6559,7 +6625,27 @@ function buildConsoleRouteUrl(route: ConsoleRouteState): string {
 }
 
 export default function App() {
-  const [authenticated,setAuthenticated]=useState(true);
+  const [authenticated,setAuthenticated]=useState(() => hasAdminSession());
+  const [bootstrapping,setBootstrapping]=useState(() => !hasAdminSession());
+  const [,setAdminProfileVersion]=useState(0);
+  useEffect(() => {
+    const unsubscribe = subscribeAdminSessionChange((isAuth) => {
+      setAuthenticated(isAuth);
+      setAdminProfileVersion((v) => v + 1);
+    });
+    if (!hasAdminSession()) {
+      void bootstrapAdminSession()
+        .then((ok) => {
+          if (ok) setAuthenticated(true);
+        })
+        .finally(() => {
+          setBootstrapping(false);
+        });
+    } else {
+      setBootstrapping(false);
+    }
+    return unsubscribe;
+  }, []);
   const [historyState, setHistoryState] = useState<{ stack: ConsoleRouteState[]; index: number }>(() => ({
     stack: [getInitialConsoleRoute()],
     index: 0,
@@ -6761,6 +6847,7 @@ export default function App() {
     if(Object.hasOwn(completeModules,active))return <ModuleScreen title={active} onInspect={setInspectEntity}/>;
     return <div className="page"><div className="panel"><div className="panel-title">Section unavailable</div><div className="panel-sub">This route is not configured.</div></div></div>;
   },[active,detail,navigate,openDetail,goBack]);
+  if(bootstrapping)return <div className="auth-shell"><div className="auth-card"><div className="auth-title">Restoring session...</div><p>Verifying admin session with Stron-Backend.</p></div></div>;
   if(!authenticated)return <AuthScreen onComplete={()=>setAuthenticated(true)}/>;
   const canGoBack = Boolean(detail) || historyState.index > 0 || active !== "Overview";
   const canGoForward = historyState.index < historyState.stack.length - 1;
@@ -6794,7 +6881,7 @@ export default function App() {
     {collapsed&&<div className="sidebar-backdrop" onClick={()=>setCollapsed(false)} aria-hidden="true"/>}
     <aside className="sidebar">
       <div className="brand" onClick={()=>navigate("Overview")}><div className="brand-mark">S</div><div><b>STRON</b><span>CONTROL CENTER</span></div></div>
-      <nav>{nav.map(n=>{const isOpen=section===n.section;return <div className={`nav-section ${isOpen?"open":""}`} key={n.section}><button type="button" className="nav-heading" aria-expanded={isOpen} onClick={()=>{if(collapsed){setSection(n.section);navigate(n.items[0])}else{setSection(prev=>prev===n.section?"":n.section)}}}><Icon name={n.icon as IconName}/><span>{n.section}</span><Icon name="chevron" size={14}/></button><div className="nav-items">{n.items.map(item=><button className={active===item||consolidatedRoutes[item]?.includes(active)?"active":""} onClick={()=>navigate(item)} key={item}><span>{item}</span>{item==="Action Queue"&&<i className="nav-badge">{shellActionCount}</i>}</button>)}</div></div>})}</nav>
+      <nav>{nav.map(n=>{const visibleItems = n.items.filter(item => hasAnyAdminPermission(NAV_ITEM_PERMISSIONS[item] || [])); if (visibleItems.length === 0) return null; const isOpen=section===n.section;return <div className={`nav-section ${isOpen?"open":""}`} key={n.section}><button type="button" className="nav-heading" aria-expanded={isOpen} onClick={()=>{if(collapsed){setSection(n.section);navigate(visibleItems[0])}else{setSection(prev=>prev===n.section?"":n.section)}}}><Icon name={n.icon as IconName}/><span>{n.section}</span><Icon name="chevron" size={14}/></button><div className="nav-items">{visibleItems.map(item=><button className={active===item||consolidatedRoutes[item]?.includes(active)?"active":""} onClick={()=>navigate(item)} key={item}><span>{item}</span>{item==="Action Queue"&&<i className="nav-badge">{shellActionCount}</i>}</button>)}</div></div>})}</nav>
       <div className="sidebar-foot"><div className="system-status"><i style={isLiveApi && shellHealth !== "healthy" ? { background: "#f59e0b" } : undefined}/><span><b>{isLiveApi && shellHealth !== "healthy" ? "Service degraded" : "Systems operational"}</b><small>{isLiveApi ? "Live · Stron-Backend" : "Offline · v1.0.0"}</small></span></div><button type="button" onClick={()=>setCollapsed(!collapsed)} aria-label={collapsed?"Expand sidebar":"Collapse sidebar"} title={collapsed?"Expand sidebar":"Collapse sidebar"}>{collapsed?"→":"←"}<span> Collapse</span></button></div>
     </aside>
     <header className="topbar">

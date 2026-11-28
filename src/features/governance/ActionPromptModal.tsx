@@ -12,6 +12,7 @@ import {
   fetchChallengeDetails,
   fetchEntitlementTimeline,
   fetchUserDetails,
+  generateIdempotencyKey,
   grantEntitlement,
   inviteAdminAccount,
   refundPayment,
@@ -30,6 +31,7 @@ import {
   updateOpsSupportTicket,
   verifyBankAccount,
 } from "../../lib/adminApi";
+import { StepUpMfaModal, useStepUpAction } from "./StepUpMfaModal";
 
 export type LiveConsoleActionMode =
   | { kind: "inviteAdmin" }
@@ -109,7 +111,15 @@ export function ActionPromptModal({
   const [fieldE, setFieldE] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reconcileWarning, setReconcileWarning] = useState<string | null>(null);
   const [extraData, setExtraData] = useState<Record<string, unknown> | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey(mode.kind));
+  const { runWithStepUp, modalProps: stepUpModalProps } = useStepUpAction((msg) => setError(msg));
+
+  useEffect(() => {
+    setIdempotencyKey(generateIdempotencyKey(mode.kind));
+    setReconcileWarning(null);
+  }, [mode]);
 
   useEffect(() => {
     if (mode.kind === "entitlementTimeline") {
@@ -136,8 +146,121 @@ export function ActionPromptModal({
       close();
       return;
     }
-    setSubmitting(true);
+    if (submitting) return;
     setError(null);
+    setReconcileWarning(null);
+
+    const executeStepUpProtected = (
+      action: string,
+      label: string,
+      fn: (stepUpToken?: string) => Promise<string>,
+    ) => {
+      void runWithStepUp(action, label, async (stepUpToken) => {
+        setSubmitting(true);
+        try {
+          const msg = await fn(stepUpToken);
+          onCompleted(msg);
+          close();
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : "Operation failed";
+          if (/reconcil/i.test(errMsg)) {
+            setReconcileWarning(errMsg);
+          } else {
+            setError(errMsg);
+          }
+        } finally {
+          setSubmitting(false);
+        }
+      });
+    };
+
+    if (mode.kind === "startImpersonation") {
+      executeStepUpProtected("IMPERSONATION_START", `Start impersonation for ${fieldA.trim()}`, async (stepUpToken) => {
+        const res = await startImpersonation(fieldA.trim(), fieldB.trim(), 15, stepUpToken);
+        return `Started read-only impersonation ${String((res.session as Record<string, unknown>)?.impersonationId || "")} for ${fieldA.trim()}.`;
+      });
+      return;
+    }
+    if (mode.kind === "revokeImpersonation") {
+      executeStepUpProtected("IMPERSONATION_REVOKE", `Revoke impersonation ${mode.id}`, async (stepUpToken) => {
+        await revokeImpersonation(mode.id, fieldB.trim() || "Ended from admin console", stepUpToken);
+        return "Impersonation session revoked.";
+      });
+      return;
+    }
+    if (mode.kind === "refundPayment") {
+      const targetPaymentId = (mode.paymentId || fieldE).trim();
+      if (!targetPaymentId) {
+        setError("Enter the Transaction / Payment ID to refund.");
+        return;
+      }
+      executeStepUpProtected("FINANCE_REFUND", `Refund payment ${targetPaymentId}`, async (stepUpToken) => {
+        const res = await refundPayment(
+          targetPaymentId,
+          fieldC === "gym_payment" ? "gym_payment" : "event",
+          fieldB.trim() || "Refund approved via admin console",
+          fieldA.trim() ? Number(fieldA.trim()) : undefined,
+          { stepUpToken, idempotencyKey },
+        );
+        if (res?.status === "RECONCILE_REQUIRED" || res?.reconcileRequired) {
+          throw new Error("RECONCILE_REQUIRED: Refund outcome from provider is pending verification. Do NOT blindly retry; inspect operation status.");
+        }
+        return `Refund processed for ${targetPaymentId}.`;
+      });
+      return;
+    }
+    if (mode.kind === "releasePayout") {
+      executeStepUpProtected("FINANCE_PAYOUT_RELEASE", `Release payout ${mode.payoutId}`, async (stepUpToken) => {
+        const res = await releasePayout(
+          mode.payoutId,
+          fieldA.trim() || `UTR_${Date.now()}`,
+          fieldB.trim() || "Released via console",
+          { stepUpToken, idempotencyKey },
+        );
+        if (res?.status === "RECONCILE_REQUIRED" || res?.reconcileRequired) {
+          throw new Error("RECONCILE_REQUIRED: Payout outcome is awaiting reconciliation. Do NOT blindly retry.");
+        }
+        return `Payout ${mode.payoutId} released.`;
+      });
+      return;
+    }
+    if (mode.kind === "runBatchPayouts") {
+      executeStepUpProtected("FINANCE_PAYOUT_BATCH", "Execute batch payouts", async (stepUpToken) => {
+        const res = await runBatchPayouts(
+          fieldB.trim() || "Scheduled batch payout",
+          fieldA.trim() || "BATCH-UTR",
+          { stepUpToken, idempotencyKey },
+        );
+        if (res?.status === "RECONCILE_REQUIRED" || res?.reconcileRequired) {
+          throw new Error("RECONCILE_REQUIRED: One or more batch payouts require reconciliation. Do NOT blindly retry.");
+        }
+        return "Batch payout run executed.";
+      });
+      return;
+    }
+    if (mode.kind === "verifyBankAccount") {
+      executeStepUpProtected("FINANCE_BANK_VERIFY", `Verify bank account ${mode.bankId}`, async (stepUpToken) => {
+        await verifyBankAccount(
+          mode.bankId,
+          fieldC === "trainer" ? "trainer" : "business",
+          fieldD === "FAILED" ? "FAILED" : "VERIFIED",
+          fieldB.trim() || "Verified via admin console",
+          { stepUpToken },
+        );
+        return `Bank account ${mode.bankId} updated.`;
+      });
+      return;
+    }
+    if (mode.kind === "restrictEntity" && /payment/i.test(mode.entityType)) {
+      const reason = fieldB.trim() || "Action confirmed via admin console";
+      executeStepUpProtected("FINANCE_REFUND", `Refund payment ${mode.entityId}`, async (stepUpToken) => {
+        await refundPayment(mode.entityId, "event", reason, undefined, { stepUpToken, idempotencyKey });
+        return `Payment ${mode.entityId} refunded.`;
+      });
+      return;
+    }
+
+    setSubmitting(true);
     try {
       let msg = "Action completed.";
       if (mode.kind === "inviteAdmin") {
@@ -147,56 +270,28 @@ export function ActionPromptModal({
           role: fieldC || "OPS_ADMIN",
         });
         msg = `Admin invite issued for ${fieldB.trim()} (${String(res.invitationId || "OK")}).`;
-      } else if (mode.kind === "startImpersonation") {
-        const res = await startImpersonation(fieldA.trim(), fieldB.trim(), 15);
-        msg = `Started read-only impersonation ${String((res.session as Record<string, unknown>)?.impersonationId || "")} for ${fieldA.trim()}.`;
-      } else if (mode.kind === "revokeImpersonation") {
-        await revokeImpersonation(mode.id, fieldB.trim() || "Ended from admin console");
-        msg = "Impersonation session revoked.";
       } else if (mode.kind === "grantEntitlement") {
-        await grantEntitlement({
-          userId: fieldA.trim(),
-          planCode: fieldD.trim() || "STRON_PRO",
-          durationDays: Number(fieldC) || 30,
-          reason: fieldB.trim() || "Admin console grant",
-        });
+        await grantEntitlement(
+          {
+            userId: fieldA.trim(),
+            ...(fieldE.trim() ? { businessId: fieldE.trim() } : {}),
+            source: (fieldD === "promo" || fieldD === "support" ? fieldD : "complimentary"),
+            days: Number(fieldC) || 30,
+            reason: fieldB.trim() || "Admin console grant",
+          },
+          idempotencyKey,
+        );
         msg = `Granted entitlement to ${fieldA.trim()}.`;
       } else if (mode.kind === "revokeEntitlement") {
-        await revokeEntitlement({
-          userId: fieldA.trim(),
-          reason: fieldB.trim() || "Revoked via admin console",
-        });
+        await revokeEntitlement(
+          {
+            userId: fieldA.trim(),
+            ...(fieldE.trim() ? { businessId: fieldE.trim() } : {}),
+            reason: fieldB.trim() || "Revoked via admin console",
+          },
+          idempotencyKey,
+        );
         msg = `Revoked entitlement for ${fieldA.trim()}.`;
-      } else if (mode.kind === "refundPayment") {
-        const targetPaymentId = (mode.paymentId || fieldE).trim();
-        if (!targetPaymentId) {
-          throw new Error("Enter the Transaction / Payment ID to refund.");
-        }
-        await refundPayment(
-          targetPaymentId,
-          fieldC === "gym_payment" ? "gym_payment" : "event",
-          fieldB.trim() || "Refund approved via admin console",
-          fieldA.trim() ? Number(fieldA.trim()) : undefined,
-        );
-        msg = `Refund processed for ${targetPaymentId}.`;
-      } else if (mode.kind === "releasePayout") {
-        await releasePayout(
-          mode.payoutId,
-          fieldA.trim() || `UTR_${Date.now()}`,
-          fieldB.trim() || "Released via console",
-        );
-        msg = `Payout ${mode.payoutId} released.`;
-      } else if (mode.kind === "runBatchPayouts") {
-        await runBatchPayouts(fieldB.trim() || "Scheduled batch payout", fieldA.trim() || "BATCH-UTR");
-        msg = "Batch payout run executed.";
-      } else if (mode.kind === "verifyBankAccount") {
-        await verifyBankAccount(
-          mode.bankId,
-          fieldC === "trainer" ? "trainer" : "business",
-          fieldD === "FAILED" ? "FAILED" : "VERIFIED",
-          fieldB.trim() || "Verified via admin console",
-        );
-        msg = `Bank account ${mode.bankId} updated.`;
       } else if (mode.kind === "adjustCredits") {
         await adjustWhatsappCredits({
           businessId: fieldA.trim(),
@@ -353,6 +448,11 @@ export function ActionPromptModal({
         </div>
 
         {error && <div style={{ color: "#f87171", fontSize: 12, marginTop: 10 }}>{error}</div>}
+        {reconcileWarning && (
+          <div style={{ color: "#fbbf24", background: "#2a200a", border: "1px solid #92400e", padding: 10, borderRadius: 8, fontSize: 12, marginTop: 10 }}>
+            <b>Reconciliation Required:</b> {reconcileWarning}
+          </div>
+        )}
 
         <div style={{ display: "grid", gap: 10, marginTop: 12 }}>
           {mode.kind === "inviteAdmin" && (
@@ -382,8 +482,15 @@ export function ActionPromptModal({
           {mode.kind === "grantEntitlement" && (
             <>
               <label style={{ fontSize: 12 }}>User UID<input value={fieldA} onChange={(e) => setFieldA(e.target.value)} placeholder="Target UID" /></label>
-              <label style={{ fontSize: 12 }}>Plan Code<input value={fieldD} onChange={(e) => setFieldD(e.target.value)} placeholder="STRON_PRO" /></label>
-              <label style={{ fontSize: 12 }}>Duration Days<input type="number" value={fieldC} onChange={(e) => setFieldC(e.target.value)} /></label>
+              <label style={{ fontSize: 12 }}>Source
+                <select value={fieldD === "promo" || fieldD === "support" ? fieldD : "complimentary"} onChange={(e) => setFieldD(e.target.value)}>
+                  <option value="complimentary">complimentary</option>
+                  <option value="promo">promo</option>
+                  <option value="support">support</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 12 }}>Business ID (optional)<input value={fieldE} onChange={(e) => setFieldE(e.target.value)} placeholder="Optional business _id" /></label>
+              <label style={{ fontSize: 12 }}>Days (1–3650)<input type="number" min={1} max={3650} value={fieldC} onChange={(e) => setFieldC(e.target.value)} /></label>
               <label style={{ fontSize: 12 }}>Reason<input value={fieldB} onChange={(e) => setFieldB(e.target.value)} placeholder="Customer goodwill grant" /></label>
             </>
           )}
@@ -391,6 +498,7 @@ export function ActionPromptModal({
           {mode.kind === "revokeEntitlement" && (
             <>
               <label style={{ fontSize: 12 }}>User UID<input value={fieldA} onChange={(e) => setFieldA(e.target.value)} placeholder="Target UID" /></label>
+              <label style={{ fontSize: 12 }}>Business ID (optional)<input value={fieldE} onChange={(e) => setFieldE(e.target.value)} placeholder="Optional business _id" /></label>
               <label style={{ fontSize: 12 }}>Reason<input value={fieldB} onChange={(e) => setFieldB(e.target.value)} placeholder="Chargeback / policy violation" /></label>
             </>
           )}
@@ -633,12 +741,13 @@ export function ActionPromptModal({
         </div>
 
         <div className="req-detail-footer" style={{ marginTop: 16 }}>
-          <button type="button" className="button default" onClick={close}><span>Cancel</span></button>
-          <button type="button" className="button primary" onClick={() => void handleSubmit()}>
+          <button type="button" className="button default" onClick={close} disabled={submitting}><span>Cancel</span></button>
+          <button type="button" className="button primary" onClick={() => void handleSubmit()} disabled={submitting}>
             <span>{mode.kind === "entitlementTimeline" || mode.kind === "challengeDetails" ? "Close" : submitting ? "Executing..." : "Confirm & Execute"}</span>
           </button>
         </div>
       </div>
+      <StepUpMfaModal {...stepUpModalProps} />
     </div>
   );
 }

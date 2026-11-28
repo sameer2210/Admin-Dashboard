@@ -22,6 +22,7 @@ export interface StepUpMfaModalProps {
 export function useStepUpAction(onError?: (message: string) => void) {
   const [pending, setPending] = useState<PendingStepUp | null>(null);
   const [code, setCode] = useState("");
+  const [initiating, setInitiating] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,9 +39,14 @@ export function useStepUpAction(onError?: (message: string) => void) {
       exec: (stepUpToken?: string) => Promise<void>,
       options?: { confirmLabel?: string },
     ) => {
+      if (initiating || submitting || pending) return;
+      setInitiating(true);
       try {
         const challenge = await initiateStepUpChallenge(action);
-        if (challenge.required && challenge.challengeToken) {
+        const needsChallenge = Boolean(
+          (challenge.stepUpRequired ?? challenge.required) && challenge.challengeToken,
+        );
+        if (needsChallenge && challenge.challengeToken) {
           setCode("");
           setError(null);
           setPending({
@@ -55,9 +61,11 @@ export function useStepUpAction(onError?: (message: string) => void) {
       } catch (err) {
         const msg = err instanceof Error ? err.message : `Failed: ${label}`;
         onError?.(msg);
+      } finally {
+        setInitiating(false);
       }
     },
-    [onError],
+    [initiating, onError, pending, submitting],
   );
 
   const confirm = useCallback(async () => {
@@ -86,7 +94,10 @@ export function useStepUpAction(onError?: (message: string) => void) {
       code,
       submitting,
       error,
-      onChangeCode: setCode,
+      onChangeCode: (value: string) => {
+        setCode(value);
+        if (error) setError(null);
+      },
       onCancel: cancel,
       onConfirm: () => {
         void confirm();
@@ -120,10 +131,16 @@ export function StepUpMfaModal({
           <div style={{ color: "#f87171", fontSize: 12, marginTop: 8 }}>{error}</div>
         )}
         <label style={{ fontSize: 12, marginTop: 10 }}>
-          Authenticator 6-digit code
+          Authenticator 6-digit code or recovery code
           <input
             value={code}
             onChange={(e) => onChangeCode(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && code.trim() && !submitting) {
+                e.preventDefault();
+                onConfirm();
+              }
+            }}
             placeholder="123456"
             maxLength={16}
             autoFocus

@@ -11,17 +11,12 @@ export interface AdminUserProfile {
   email: string;
   name?: string;
   role: string;
+  permissions?: string[];
 }
 
-let inMemoryToken: string | null = (() => {
-  try {
-    return typeof sessionStorage !== "undefined"
-      ? sessionStorage.getItem(TOKEN_STORAGE_KEY)
-      : null;
-  } catch {
-    return null;
-  }
-})();
+// Access token is kept strictly in memory (never written to sessionStorage/localStorage);
+// page reloads restore the session via HttpOnly refresh cookie (`bootstrapAdminSession`).
+let inMemoryToken: string | null = null;
 
 let inMemoryAdminUser: AdminUserProfile | null = (() => {
   try {
@@ -37,6 +32,37 @@ let inMemoryAdminUser: AdminUserProfile | null = (() => {
 
 let inMemoryCsrfToken: string | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
+const sessionListeners = new Set<(authenticated: boolean, profile: AdminUserProfile | null) => void>();
+
+export function subscribeAdminSessionChange(
+  listener: (authenticated: boolean, profile: AdminUserProfile | null) => void,
+): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
+function notifySessionListeners(authenticated: boolean, profile: AdminUserProfile | null) {
+  for (const listener of sessionListeners) {
+    try {
+      listener(authenticated, profile);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === "stron_admin_logout_ping" && inMemoryToken) {
+      inMemoryToken = null;
+      inMemoryAdminUser = null;
+      inMemoryCsrfToken = null;
+      notifySessionListeners(false, null);
+    }
+  });
+}
 
 function readCsrfCookie(): string | null {
   try {
@@ -64,6 +90,19 @@ export function hasAdminSession(): boolean {
   return Boolean(inMemoryToken);
 }
 
+export function hasAdminPermission(permission: string): boolean {
+  const profile = inMemoryAdminUser;
+  if (!profile) return false;
+  if (String(profile.role || "").toUpperCase() === "SUPER_ADMIN") return true;
+  if (!Array.isArray(profile.permissions)) return true;
+  return profile.permissions.includes(permission);
+}
+
+export function hasAnyAdminPermission(permissions: string[]): boolean {
+  if (permissions.length === 0) return true;
+  return permissions.some((p) => hasAdminPermission(p));
+}
+
 export function setAdminSession(
   token: string | null,
   user: AdminUserProfile | null = null,
@@ -75,14 +114,30 @@ export function setAdminSession(
   else if (!token) inMemoryCsrfToken = null;
   try {
     if (typeof sessionStorage !== "undefined") {
-      if (token) sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      // Remove any legacy persisted access token from prior versions
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
       if (user) sessionStorage.setItem(USER_STORAGE_KEY, JSON.stringify(user));
       else sessionStorage.removeItem(USER_STORAGE_KEY);
+    }
+    if (!token && typeof localStorage !== "undefined") {
+      localStorage.setItem("stron_admin_logout_ping", String(Date.now()));
     }
   } catch {
     // Ignore restricted browser storage environments
   }
+  notifySessionListeners(Boolean(token), user);
+}
+
+export async function bootstrapAdminSession(): Promise<boolean> {
+  if (inMemoryToken) {
+    try {
+      await fetchCurrentAdmin();
+      return true;
+    } catch {
+      return await tryRefreshAdminSession();
+    }
+  }
+  return await tryRefreshAdminSession();
 }
 
 export class AdminApiError extends Error {
@@ -236,7 +291,11 @@ export async function loginAdmin(email: string, password: string) {
   return { mfaRequired: false as const, token, user };
 }
 
-export async function verifyAdminMfaLogin(challengeToken: string, code: string) {
+export async function verifyAdminMfaLogin(mfaChallengeToken: string, input: string) {
+  const trimmed = input.trim();
+  const payload = /^\d{6}$/.test(trimmed)
+    ? { mfaChallengeToken, code: trimmed }
+    : { mfaChallengeToken, recoveryCode: trimmed };
   const res = await adminFetch<{
     accessToken?: string;
     token?: string;
@@ -244,7 +303,7 @@ export async function verifyAdminMfaLogin(challengeToken: string, code: string) 
     admin?: AdminUserProfile;
   }>("/auth/mfa/verify", {
     method: "POST",
-    body: JSON.stringify({ challengeToken, code }),
+    body: JSON.stringify(payload),
   });
   const token = res.accessToken || res.token;
   if (!token) {
@@ -577,43 +636,87 @@ export const fetchRevenueList = (
   );
 };
 
-const makeIdempotencyKey = (prefix: string) =>
-  `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+export const generateIdempotencyKey = (prefix: string): string => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+};
+
+export interface FinancialActionOptions {
+  stepUpToken?: string;
+  idempotencyKey?: string;
+}
+
+export interface FinancialActionResult {
+  operationId?: string;
+  status?: string;
+  reconcileRequired?: boolean;
+  message?: string;
+  [key: string]: unknown;
+}
 
 export const refundPayment = (
   id: string,
   source: "event" | "gym_payment",
   reason: string,
   amount?: number,
-) =>
-  adminFetch(`/revenue/payments/${encodeURIComponent(id)}/refund`, {
+  options?: FinancialActionOptions,
+) => {
+  const headers: Record<string, string> = {
+    "Idempotency-Key": options?.idempotencyKey || generateIdempotencyKey("refund"),
+  };
+  if (options?.stepUpToken) headers["X-Admin-Step-Up-Token"] = options.stepUpToken;
+  return adminFetch<FinancialActionResult>(`/revenue/payments/${encodeURIComponent(id)}/refund`, {
     method: "POST",
-    headers: { "Idempotency-Key": makeIdempotencyKey("refund") },
+    headers,
     body: JSON.stringify({ source, reason, ...(amount !== undefined ? { amount } : {}) }),
   });
+};
 
-export const releasePayout = (id: string, releaseReference: string, reason: string) =>
-  adminFetch(`/revenue/payouts/${encodeURIComponent(id)}/release`, {
+export const releasePayout = (
+  id: string,
+  releaseReference: string,
+  reason: string,
+  options?: FinancialActionOptions,
+) => {
+  const headers: Record<string, string> = {
+    "Idempotency-Key": options?.idempotencyKey || generateIdempotencyKey("payout"),
+  };
+  if (options?.stepUpToken) headers["X-Admin-Step-Up-Token"] = options.stepUpToken;
+  return adminFetch<FinancialActionResult>(`/revenue/payouts/${encodeURIComponent(id)}/release`, {
     method: "POST",
-    headers: { "Idempotency-Key": makeIdempotencyKey("payout") },
+    headers,
     body: JSON.stringify({ releaseReference, reason }),
   });
+};
 
-export const runBatchPayouts = (reason: string, releaseReferencePrefix = "BATCH-UTR") =>
-  adminFetch("/revenue/payouts/run", {
+export const runBatchPayouts = (
+  reason: string,
+  releaseReferencePrefix = "BATCH-UTR",
+  options?: FinancialActionOptions,
+) => {
+  const headers: Record<string, string> = {
+    "Idempotency-Key": options?.idempotencyKey || generateIdempotencyKey("batch_payout"),
+  };
+  if (options?.stepUpToken) headers["X-Admin-Step-Up-Token"] = options.stepUpToken;
+  return adminFetch<FinancialActionResult>("/revenue/payouts/run", {
     method: "POST",
-    headers: { "Idempotency-Key": makeIdempotencyKey("batch_payout") },
+    headers,
     body: JSON.stringify({ releaseReferencePrefix, reason }),
   });
+};
 
 export const verifyBankAccount = (
   id: string,
   ownerType: "business" | "trainer",
   status: "VERIFIED" | "FAILED",
   reason: string,
+  options?: Pick<FinancialActionOptions, "stepUpToken">,
 ) =>
-  adminFetch(`/revenue/bank-accounts/${encodeURIComponent(id)}/verify`, {
+  adminFetch<Record<string, unknown>>(`/revenue/bank-accounts/${encodeURIComponent(id)}/verify`, {
     method: "POST",
+    headers: options?.stepUpToken ? { "X-Admin-Step-Up-Token": options.stepUpToken } : undefined,
     body: JSON.stringify({ ownerType, status, reason }),
   });
 
@@ -754,7 +857,8 @@ export async function downloadReportCsv(
   type: "users" | "events" | "subscriptions" | "businesses" | "executive_summary",
   from?: string,
   to?: string,
-) {
+  _retried = false,
+): Promise<void> {
   const qs = new URLSearchParams({ format: "csv" });
   if (from) qs.set("from", from);
   if (to) qs.set("to", to);
@@ -763,6 +867,13 @@ export async function downloadReportCsv(
     credentials: "include",
     headers: inMemoryToken ? { Authorization: `Bearer ${inMemoryToken}` } : {},
   });
+  if (res.status === 401 && !_retried && inMemoryToken) {
+    const refreshed = await tryRefreshAdminSession();
+    if (refreshed) {
+      return downloadReportCsv(type, from, to, true);
+    }
+    setAdminSession(null, null, null);
+  }
   if (!res.ok) {
     throw new AdminApiError(`Failed to export ${type} report (${res.status})`, res.status);
   }
@@ -785,20 +896,51 @@ export const revokeOtherOwnAdminSessions = () =>
 export const logoutAllAdminSessions = () =>
   adminFetch("/auth/logout-all", { method: "POST" });
 
+export interface MfaStatusData {
+  enabled: boolean;
+  status: string;
+  enrolledAt?: string | null;
+  lastVerifiedAt?: string | null;
+  remainingRecoveryCodesCount?: number;
+}
+
+export interface MfaEnrollInitData {
+  otpauthUri?: string;
+  manualEntryKey?: string;
+  expiresAt?: string;
+  otpauthUrl?: string;
+  secret?: string;
+}
+
 export const fetchMfaStatus = () =>
-  adminFetch<Record<string, unknown>>("/auth/mfa/status");
+  adminFetch<MfaStatusData>("/auth/mfa/status");
 
 export const initiateStepUpChallenge = (action: string) =>
-  adminFetch<{ required: boolean; challengeToken?: string; expiresIn?: number }>(
-    "/auth/mfa/step-up/initiate",
-    { method: "POST", body: JSON.stringify({ action }) },
-  );
-
-export const verifyStepUpChallenge = (challengeToken: string, code: string) =>
-  adminFetch<{ stepUpToken: string; expiresIn: number }>("/auth/mfa/step-up/verify", {
+  adminFetch<{
+    stepUpRequired?: boolean;
+    required?: boolean;
+    challengeToken?: string;
+    expiresAt?: string;
+    expiresIn?: number;
+    action?: string;
+  }>("/auth/mfa/step-up/initiate", {
     method: "POST",
-    body: JSON.stringify({ challengeToken, code }),
+    body: JSON.stringify({ action }),
   });
+
+export const verifyStepUpChallenge = (challengeToken: string, input: string) => {
+  const trimmed = input.trim();
+  const payload = /^\d{6}$/.test(trimmed)
+    ? { challengeToken, code: trimmed }
+    : { challengeToken, recoveryCode: trimmed };
+  return adminFetch<{ stepUpToken: string; expiresIn?: number; expiresAt?: string }>(
+    "/auth/mfa/step-up/verify",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+};
 
 export const fetchAdminTeam = (params: { q?: string; role?: string; page?: number; limit?: number } = {}) => {
   const qs = new URLSearchParams();
@@ -962,18 +1104,29 @@ export const fetchImpersonations = () =>
     "/impersonations",
   );
 
-export const startImpersonation = (targetUid: string, reason: string, durationMinutes = 15) =>
+export const startImpersonation = (
+  targetUid: string,
+  reason: string,
+  durationMinutes = 15,
+  stepUpToken?: string,
+) =>
   adminFetch<{ session: Record<string, unknown>; targetProfile: Record<string, unknown> }>(
     "/impersonations",
     {
       method: "POST",
+      headers: stepUpToken ? { "X-Admin-Step-Up-Token": stepUpToken } : undefined,
       body: JSON.stringify({ targetUid, reason, durationMinutes }),
     },
   );
 
-export const revokeImpersonation = (id: string, reason = "Ended via console") =>
+export const revokeImpersonation = (
+  id: string,
+  reason = "Ended via console",
+  stepUpToken?: string,
+) =>
   adminFetch(`/impersonations/${encodeURIComponent(id)}/revoke`, {
     method: "POST",
+    headers: stepUpToken ? { "X-Admin-Step-Up-Token": stepUpToken } : undefined,
     body: JSON.stringify({ reason }),
   });
 
@@ -997,24 +1150,24 @@ export const fetchUserWorkspaceTabs = (uid: string) =>
 export const grantEntitlement = (body: {
   userId?: string;
   businessId?: string;
-  planCode?: string;
-  durationDays?: number;
-  reason: string;
-}) =>
+  source?: "complimentary" | "promo" | "support";
+  days?: number;
+  reason?: string;
+}, idempotencyKey?: string) =>
   adminFetch("/entitlements/grant", {
     method: "POST",
-    headers: { "Idempotency-Key": makeIdempotencyKey("ent_grant") },
+    headers: { "Idempotency-Key": idempotencyKey || generateIdempotencyKey("ent_grant") },
     body: JSON.stringify(body),
   });
 
 export const revokeEntitlement = (body: {
   userId?: string;
   businessId?: string;
-  reason: string;
-}) =>
+  reason?: string;
+}, idempotencyKey?: string) =>
   adminFetch("/entitlements/revoke", {
     method: "POST",
-    headers: { "Idempotency-Key": makeIdempotencyKey("ent_revoke") },
+    headers: { "Idempotency-Key": idempotencyKey || generateIdempotencyKey("ent_revoke") },
     body: JSON.stringify(body),
   });
 
@@ -1094,7 +1247,7 @@ export const acceptAdminInvite = (body: { token: string; password: string; name?
   });
 
 export const initiateMfaEnroll = (password: string) =>
-  adminFetch<{ otpauthUrl?: string; secret?: string; qrDataUrl?: string }>("/auth/mfa/enroll/initiate", {
+  adminFetch<MfaEnrollInitData>("/auth/mfa/enroll/initiate", {
     method: "POST",
     body: JSON.stringify({ password }),
   });
@@ -1106,7 +1259,7 @@ export const verifyMfaEnroll = (code: string) =>
   });
 
 export const reenrollMfa = (password: string, code: string) =>
-  adminFetch<{ otpauthUrl?: string; secret?: string; recoveryCodes?: string[] }>("/auth/mfa/reenroll", {
+  adminFetch<MfaEnrollInitData & { recoveryCodes?: string[] }>("/auth/mfa/reenroll", {
     method: "POST",
     body: JSON.stringify({ password, code }),
   });

@@ -46,9 +46,10 @@ const shortDate = (value: unknown) => {
 export async function loadLiveDataPageResult(
   title: string,
   q?: string,
+  page = 1,
 ): Promise<{ rows: string[][]; total?: number } | null> {
   if (title === "Accounts" || title === "Users") {
-    const res = await fetchUsers({ q, limit: 25 });
+    const res = await fetchUsers({ q, page, limit: 25 });
     const rows = (res.users || []).map((u) => {
       const profiles: string[] = [];
       const p = (u.profiles || {}) as Record<string, boolean>;
@@ -70,7 +71,7 @@ export async function loadLiveDataPageResult(
   }
 
   if (title === "Businesses") {
-    const res = await fetchUserCohort("businesses", { q, limit: 25 });
+    const res = await fetchUserCohort("businesses", { q, page, limit: 25 });
     const rows = (res.items || []).map((b) => [
       String(b.businessName || "Business"),
       String(b.id || b._id || ""),
@@ -84,7 +85,7 @@ export async function loadLiveDataPageResult(
   }
 
   if (title === "Events") {
-    const res = await fetchEventsList({ q, limit: 25 });
+    const res = await fetchEventsList({ q, page, limit: 25 });
     const rows = (res.events || []).map((e) => [
       String(e.title || "Event"),
       String(e.key || ""),
@@ -99,7 +100,7 @@ export async function loadLiveDataPageResult(
 
   if (title === "Admin Team") {
     try {
-      const res = await fetchAdminTeam({ q, limit: 25 });
+      const res = await fetchAdminTeam({ q, page, limit: 25 });
       const rows = (res.admins || []).map((a) => [
         String(a.name || a.email || "Admin"),
         String(a.role || "SUPER_ADMIN"),
@@ -128,7 +129,7 @@ export async function loadLiveDataPageResult(
   }
 
   if (title === "Audit Logs") {
-    const res = await fetchAuditLogs({ action: q || undefined, limit: 25 });
+    const res = await fetchAuditLogs({ action: q || undefined, page, limit: 25 });
     const logs = res.items || [];
     const rows = logs.map((l) => [
       l.timestamp
@@ -175,7 +176,7 @@ export async function loadLiveDataPageRows(title: string, q?: string): Promise<s
 /**
  * Fetches live backend rows formatted for Ankush's `ModuleScreen` tables across Product, Revenue & Operations.
  */
-export async function loadLiveModuleRows(title: string, q?: string): Promise<string[][] | null> {
+export async function loadLiveModuleRows(title: string, q?: string, page = 1): Promise<string[][] | null> {
   const productDomainMap: Record<string, string> = {
     Activity: "races",
     "Social Feed": "posts",
@@ -198,7 +199,7 @@ export async function loadLiveModuleRows(title: string, q?: string): Promise<str
 
   const productDomain = productDomainMap[title];
   if (productDomain) {
-    const res = await fetchProductDomain(productDomain, { q, limit: 25 });
+    const res = await fetchProductDomain(productDomain, { q, page, limit: 25 });
     return (res.items || []).map((item) => [
       String(
         item.title ||
